@@ -20,16 +20,17 @@ def get_appointment_service(db: AsyncSession = Depends(get_db)) -> AppointmentSe
 @router.post("/", response_model=AppointmentResponse, status_code=201)
 async def create_appointment(
     data: AppointmentCreate,
+    branch_id: Optional[UUID] = Depends(get_branch_context),
     current_user: User = Depends(get_current_user),
     service: AppointmentService = Depends(get_appointment_service),
 ):
     try:
         if not current_user.tenant_id:
             raise HTTPException(status_code=403, detail="User is not associated with an active hospital tenant")
-        return await service.create_appointment(data, current_user.tenant_id)
+        return await service.create_appointment(data, current_user.tenant_id, branch_id=branch_id)
 
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e))
     except (InvalidAppointmentDateError, ActiveAppointmentExistsError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -89,5 +90,5 @@ async def update_appointment(
         return await service.update_appointment(appointment_id, data)
     except AppointmentNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    except InvalidAppointmentDateError as e:
+    except (InvalidAppointmentDateError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e))

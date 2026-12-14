@@ -40,6 +40,9 @@ class GRNCreate(BaseModel):
 class DispenseItem(BaseModel):
     item_code: str
     quantity: int
+    item_name: Optional[str] = None
+    batch_id: Optional[UUID] = None
+    batch_number: Optional[str] = None
 
 class DispenseRequest(BaseModel):
     patient_id: UUID
