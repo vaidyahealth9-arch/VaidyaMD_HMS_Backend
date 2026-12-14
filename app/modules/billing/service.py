@@ -624,12 +624,22 @@ class BillingService:
         patient = await self.db.get(Patient, invoice.patient_id)
         return self._build_invoice_response(invoice, patient)
 
-    async def cancel_invoice(self, invoice_id: UUID, reason: str, cancelled_by: Optional[UUID] = None) -> InvoiceResponse:
+    async def cancel_invoice(
+        self,
+        invoice_id: UUID,
+        reason: str,
+        cancelled_by: Optional[UUID] = None,
+        tenant_id: Optional[UUID] = None,
+    ) -> InvoiceResponse:
         invoice = await self.db.get(Invoice, invoice_id)
-        if not invoice:
+        if not invoice or (tenant_id and invoice.tenant_id != tenant_id):
             raise InvoiceNotFoundError("Invoice not found")
         if invoice.status == InvoiceStatus.CANCELLED:
             raise ValueError("Invoice is already cancelled")
+        if invoice.status == InvoiceStatus.REFUNDED:
+            raise ValueError("Refunded invoices cannot be cancelled")
+        if (invoice.paid_amount or Decimal("0")) > Decimal("0"):
+            raise ValueError("Cannot cancel an invoice with recorded payments. Please process a refund first.")
 
         invoice.status = InvoiceStatus.CANCELLED
         cancel_note = f"CANCELLED: {reason}"

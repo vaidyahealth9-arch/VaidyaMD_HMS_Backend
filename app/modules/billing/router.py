@@ -175,8 +175,14 @@ async def cancel_invoice(
     current_user: User = Depends(get_current_user),
     service: BillingService = Depends(get_billing_service),
 ):
+    check_admin(current_user)
     try:
-        return await service.cancel_invoice(invoice_id, payload.reason, payload.cancelled_by or current_user.id)
+        return await service.cancel_invoice(
+            invoice_id,
+            payload.reason,
+            payload.cancelled_by or current_user.id,
+            tenant_id=current_user.tenant_id,
+        )
     except InvoiceNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
