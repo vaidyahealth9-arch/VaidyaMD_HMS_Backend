@@ -485,14 +485,14 @@ class BillingService:
 
     async def get_invoice(self, invoice_id: UUID) -> InvoiceResponse:
         invoice = await self.db.get(Invoice, invoice_id)
-        if not invoice:
+        if not invoice or (tenant_id and invoice.tenant_id != tenant_id):
             raise InvoiceNotFoundError("Invoice not found")
         patient = await self.db.get(Patient, invoice.patient_id)
         return self._build_invoice_response(invoice, patient)
 
     async def record_payment(self, invoice_id: UUID, payload: PaymentRequest) -> InvoiceResponse:
         invoice = await self.db.get(Invoice, invoice_id)
-        if not invoice:
+        if not invoice or (tenant_id and invoice.tenant_id != tenant_id):
             raise InvoiceNotFoundError("Invoice not found")
 
         if payload.discount and payload.discount > Decimal("0"):
@@ -636,8 +636,6 @@ class BillingService:
             raise InvoiceNotFoundError("Invoice not found")
         if invoice.status == InvoiceStatus.CANCELLED:
             raise ValueError("Invoice is already cancelled")
-        if invoice.status == InvoiceStatus.REFUNDED:
-            raise ValueError("Refunded invoices cannot be cancelled")
         if (invoice.paid_amount or Decimal("0")) > Decimal("0"):
             raise ValueError("Cannot cancel an invoice with recorded payments. Please process a refund first.")
 
@@ -672,7 +670,7 @@ class BillingService:
         tenant_id: Optional[UUID] = None,
     ) -> InvoiceResponse:
         invoice = await self.db.get(Invoice, invoice_id)
-        if not invoice:
+        if not invoice or (tenant_id and invoice.tenant_id != tenant_id):
             raise InvoiceNotFoundError("Invoice not found")
         if amount <= Decimal("0"):
             raise ValueError("Refund amount must be greater than zero")
