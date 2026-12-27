@@ -26,6 +26,56 @@ from app.core.dependencies import get_current_user, get_branch_context
 
 router = APIRouter(prefix="/analytics", tags=["Revenue Leakage & Hospital Analytics"])
 
+# Exclude cancelled & refunded invoices from all revenue / leakage analytics
+_EXCLUDED_INVOICE_STATUSES = (InvoiceStatus.CANCELLED, InvoiceStatus.REFUNDED)
+_ACTIVE_INVOICE_FILTER = Invoice.status.notin_(_EXCLUDED_INVOICE_STATUSES)
+
+# Non-diagnostic clinical record types (OPD / triage notes should never appear as lab tests)
+_NON_DIAGNOSTIC_RECORD_TYPES = (
+    "opd_consultation",
+    "nurse_triage",
+    "vitals",
+    "prescription",
+    "discharge_summary",
+    "follow_up",
+    "soap_note",
+    "clinical_note",
+)
+
+
+def _resolve_timeframe_bounds(
+    timeframe: Optional[str],
+    start_date: Optional[str],
+    end_date: Optional[str],
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    now = datetime.utcnow()
+    start_time = None
+    end_time = None
+    if start_date:
+        try:
+            start_time = datetime.fromisoformat(start_date).replace(hour=0, minute=0, second=0, microsecond=0)
+        except Exception:
+            pass
+    if end_date:
+        try:
+            end_time = datetime.fromisoformat(end_date).replace(hour=23, minute=59, second=59, microsecond=999999)
+        except Exception:
+            pass
+    if not start_time:
+        if timeframe == "today":
+            start_time = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        elif timeframe == "7d":
+            start_time = now - timedelta(days=7)
+        elif timeframe == "30d":
+            start_time = now - timedelta(days=30)
+        elif timeframe == "90d":
+            start_time = now - timedelta(days=90)
+        elif timeframe == "this_month":
+            start_time = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        elif timeframe == "this_year":
+            start_time = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    return start_time, end_time
+
 
 class ResolveLeakagePayload(BaseModel):
     leakage_item_id: str
@@ -122,12 +172,12 @@ async def get_revenue_breakdown(
                 Invoice.source_module.ilike("%op%"),
             )
 
-    # 1. Total Billed, Collected, and Invoices Count via SQL func.sum
+    # 1. Total Billed, Collected, and Invoices Count via SQL func.sum (active invoices only)
     kpi_query = select(
         func.coalesce(func.sum(Invoice.total_amount), 0.0).label("total_billed"),
         func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("total_collected"),
         func.count(Invoice.id).label("invoices_count"),
-    )
+    ).where(_ACTIVE_INVOICE_FILTER)
     if start_time:
         kpi_query = kpi_query.where(Invoice.created_at >= start_time)
     if end_time:
@@ -148,97 +198,52 @@ async def get_revenue_breakdown(
     pending_collections = max(0.0, total_billed - total_collected)
     collection_efficiency = round((total_collected / total_billed * 100), 1) if total_billed > 0 else 0.0
 
-    # 2. Dynamic Department Breakdown via SQL CASE aggregation
-    dept_query = select(
-        func.coalesce(func.sum(case((or_(
-            Invoice.appointment_source.ilike("%IVF%"),
-            Invoice.appointment_source.ilike("%ART%"),
-            Invoice.appointment_source.ilike("%PACKAGE%"),
-            Invoice.appointment_source.ilike("%EMBRYO%")
-        ), Invoice.total_amount), else_=0.0)), 0.0).label("ivf_rev"),
-        func.coalesce(func.count(case((or_(
-            Invoice.appointment_source.ilike("%IVF%"),
-            Invoice.appointment_source.ilike("%ART%"),
-            Invoice.appointment_source.ilike("%PACKAGE%"),
-            Invoice.appointment_source.ilike("%EMBRYO%")
-        ), 1))), 0).label("ivf_cnt"),
-
-        func.coalesce(func.sum(case((or_(
-            Invoice.appointment_source.ilike("%PHARM%"),
-            Invoice.appointment_source.ilike("%RX%"),
-            Invoice.appointment_source.ilike("%MED%")
-        ), Invoice.total_amount), else_=0.0)), 0.0).label("pharm_rev"),
-        func.coalesce(func.count(case((or_(
-            Invoice.appointment_source.ilike("%PHARM%"),
-            Invoice.appointment_source.ilike("%RX%"),
-            Invoice.appointment_source.ilike("%MED%")
-        ), 1))), 0).label("pharm_cnt"),
-
-        func.coalesce(func.sum(case((or_(
-            Invoice.appointment_source.ilike("%IP%"),
-            Invoice.appointment_source.ilike("%WARD%"),
-            Invoice.appointment_source.ilike("%SURGERY%"),
-            Invoice.appointment_source.ilike("%ADMISSION%")
-        ), Invoice.total_amount), else_=0.0)), 0.0).label("ipd_rev"),
-        func.coalesce(func.count(case((or_(
-            Invoice.appointment_source.ilike("%IP%"),
-            Invoice.appointment_source.ilike("%WARD%"),
-            Invoice.appointment_source.ilike("%SURGERY%"),
-            Invoice.appointment_source.ilike("%ADMISSION%")
-        ), 1))), 0).label("ipd_cnt"),
-
-        func.coalesce(func.sum(case((or_(
-            Invoice.appointment_source.ilike("%LIMS%"),
-            Invoice.appointment_source.ilike("%LAB%"),
-            Invoice.appointment_source.ilike("%ANDROLOGY%"),
-            Invoice.appointment_source.ilike("%CASA%"),
-            Invoice.appointment_source.ilike("%DIAGNOSTIC%")
-        ), Invoice.total_amount), else_=0.0)), 0.0).label("lims_rev"),
-        func.coalesce(func.count(case((or_(
-            Invoice.appointment_source.ilike("%LIMS%"),
-            Invoice.appointment_source.ilike("%LAB%"),
-            Invoice.appointment_source.ilike("%ANDROLOGY%"),
-            Invoice.appointment_source.ilike("%CASA%"),
-            Invoice.appointment_source.ilike("%DIAGNOSTIC%")
-        ), 1))), 0).label("lims_cnt"),
-
-        func.coalesce(func.sum(case((and_(
-            ~Invoice.appointment_source.ilike("%IVF%"),
-            ~Invoice.appointment_source.ilike("%ART%"),
-            ~Invoice.appointment_source.ilike("%PACKAGE%"),
-            ~Invoice.appointment_source.ilike("%EMBRYO%"),
-            ~Invoice.appointment_source.ilike("%PHARM%"),
-            ~Invoice.appointment_source.ilike("%RX%"),
-            ~Invoice.appointment_source.ilike("%MED%"),
-            ~Invoice.appointment_source.ilike("%IP%"),
-            ~Invoice.appointment_source.ilike("%WARD%"),
-            ~Invoice.appointment_source.ilike("%SURGERY%"),
-            ~Invoice.appointment_source.ilike("%ADMISSION%"),
-            ~Invoice.appointment_source.ilike("%LIMS%"),
-            ~Invoice.appointment_source.ilike("%LAB%"),
-            ~Invoice.appointment_source.ilike("%ANDROLOGY%"),
-            ~Invoice.appointment_source.ilike("%CASA%"),
-            ~Invoice.appointment_source.ilike("%DIAGNOSTIC%"),
-        ), Invoice.total_amount), else_=0.0)), 0.0).label("opd_rev"),
-        func.coalesce(func.count(case((and_(
-            ~Invoice.appointment_source.ilike("%IVF%"),
-            ~Invoice.appointment_source.ilike("%ART%"),
-            ~Invoice.appointment_source.ilike("%PACKAGE%"),
-            ~Invoice.appointment_source.ilike("%EMBRYO%"),
-            ~Invoice.appointment_source.ilike("%PHARM%"),
-            ~Invoice.appointment_source.ilike("%RX%"),
-            ~Invoice.appointment_source.ilike("%MED%"),
-            ~Invoice.appointment_source.ilike("%IP%"),
-            ~Invoice.appointment_source.ilike("%WARD%"),
-            ~Invoice.appointment_source.ilike("%SURGERY%"),
-            ~Invoice.appointment_source.ilike("%ADMISSION%"),
-            ~Invoice.appointment_source.ilike("%LIMS%"),
-            ~Invoice.appointment_source.ilike("%LAB%"),
-            ~Invoice.appointment_source.ilike("%ANDROLOGY%"),
-            ~Invoice.appointment_source.ilike("%CASA%"),
-            ~Invoice.appointment_source.ilike("%DIAGNOSTIC%"),
-        ), 1))), 0).label("opd_cnt"),
+    # 2. Dynamic Department Breakdown via SQL CASE aggregation (active invoices, NULL-safe)
+    src_col = func.coalesce(Invoice.appointment_source, "")
+    mod_col = func.coalesce(Invoice.source_module, "")
+    is_ivf = or_(
+        src_col.ilike("%IVF%"),
+        src_col.ilike("%ART%"),
+        src_col.ilike("%PACKAGE%"),
+        src_col.ilike("%EMBRYO%"),
+        mod_col.ilike("%fertility%"),
+        mod_col.ilike("%package%"),
     )
+    is_pharm = or_(
+        src_col.ilike("%PHARM%"),
+        src_col.ilike("%RX%"),
+        src_col.ilike("%MED%"),
+        mod_col.ilike("%pharm%"),
+    )
+    is_ipd = or_(
+        src_col.ilike("%IP%"),
+        src_col.ilike("%WARD%"),
+        src_col.ilike("%SURGERY%"),
+        src_col.ilike("%ADMISSION%"),
+        mod_col.ilike("%ipd%"),
+    )
+    is_lims = or_(
+        src_col.ilike("%LIMS%"),
+        src_col.ilike("%LAB%"),
+        src_col.ilike("%ANDROLOGY%"),
+        src_col.ilike("%CASA%"),
+        src_col.ilike("%DIAGNOSTIC%"),
+        mod_col.ilike("%lims%"),
+    )
+    is_opd = and_(~is_ivf, ~is_pharm, ~is_ipd, ~is_lims)
+
+    dept_query = select(
+        func.coalesce(func.sum(case((is_ivf, Invoice.total_amount), else_=0.0)), 0.0).label("ivf_rev"),
+        func.coalesce(func.count(case((is_ivf, 1))), 0).label("ivf_cnt"),
+        func.coalesce(func.sum(case((is_pharm, Invoice.total_amount), else_=0.0)), 0.0).label("pharm_rev"),
+        func.coalesce(func.count(case((is_pharm, 1))), 0).label("pharm_cnt"),
+        func.coalesce(func.sum(case((is_ipd, Invoice.total_amount), else_=0.0)), 0.0).label("ipd_rev"),
+        func.coalesce(func.count(case((is_ipd, 1))), 0).label("ipd_cnt"),
+        func.coalesce(func.sum(case((is_lims, Invoice.total_amount), else_=0.0)), 0.0).label("lims_rev"),
+        func.coalesce(func.count(case((is_lims, 1))), 0).label("lims_cnt"),
+        func.coalesce(func.sum(case((is_opd, Invoice.total_amount), else_=0.0)), 0.0).label("opd_rev"),
+        func.coalesce(func.count(case((is_opd, 1))), 0).label("opd_cnt"),
+    ).where(_ACTIVE_INVOICE_FILTER)
     if start_time:
         dept_query = dept_query.where(Invoice.created_at >= start_time)
     if end_time:
@@ -313,7 +318,7 @@ async def get_revenue_breakdown(
                 Invoice.created_at < slot_end,
             )
             if current_user.tenant_id:
-                m_query = m_query.where(Invoice.tenant_id == current_user.tenant_id)
+                m_query = m_query.where(_ACTIVE_INVOICE_FILTER, Invoice.tenant_id == current_user.tenant_id)
             if branch_id:
                 m_query = m_query.where(Invoice.branch_id == branch_id)
             m_res = await db.execute(m_query)
@@ -368,7 +373,7 @@ async def get_revenue_breakdown(
                 Invoice.created_at <= d_end,
             )
             if current_user.tenant_id:
-                m_query = m_query.where(Invoice.tenant_id == current_user.tenant_id)
+                m_query = m_query.where(_ACTIVE_INVOICE_FILTER, Invoice.tenant_id == current_user.tenant_id)
             if branch_id:
                 m_query = m_query.where(Invoice.branch_id == branch_id)
             m_res = await db.execute(m_query)
@@ -423,7 +428,7 @@ async def get_revenue_breakdown(
                 Invoice.created_at <= d_end,
             )
             if current_user.tenant_id:
-                m_query = m_query.where(Invoice.tenant_id == current_user.tenant_id)
+                m_query = m_query.where(_ACTIVE_INVOICE_FILTER, Invoice.tenant_id == current_user.tenant_id)
             if branch_id:
                 m_query = m_query.where(Invoice.branch_id == branch_id)
             m_res = await db.execute(m_query)
@@ -481,7 +486,7 @@ async def get_revenue_breakdown(
                 Invoice.created_at <= d_end,
             )
             if current_user.tenant_id:
-                m_query = m_query.where(Invoice.tenant_id == current_user.tenant_id)
+                m_query = m_query.where(_ACTIVE_INVOICE_FILTER, Invoice.tenant_id == current_user.tenant_id)
             if branch_id:
                 m_query = m_query.where(Invoice.branch_id == branch_id)
             m_res = await db.execute(m_query)
@@ -538,7 +543,7 @@ async def get_revenue_breakdown(
                 Invoice.created_at < m_end,
             )
             if current_user.tenant_id:
-                m_query = m_query.where(Invoice.tenant_id == current_user.tenant_id)
+                m_query = m_query.where(_ACTIVE_INVOICE_FILTER, Invoice.tenant_id == current_user.tenant_id)
             if branch_id:
                 m_query = m_query.where(Invoice.branch_id == branch_id)
             m_res = await db.execute(m_query)
@@ -569,7 +574,7 @@ async def get_revenue_breakdown(
                     func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("m_col"),
                 ).where(Invoice.created_at >= curr_cursor, Invoice.created_at < slot_end)
                 if current_user.tenant_id:
-                    m_query = m_query.where(Invoice.tenant_id == current_user.tenant_id)
+                    m_query = m_query.where(_ACTIVE_INVOICE_FILTER, Invoice.tenant_id == current_user.tenant_id)
                 if branch_id:
                     m_query = m_query.where(Invoice.branch_id == branch_id)
                 m_res = await db.execute(m_query)
@@ -591,7 +596,7 @@ async def get_revenue_breakdown(
                     func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("m_col"),
                 ).where(Invoice.created_at >= d_start, Invoice.created_at <= d_end)
                 if current_user.tenant_id:
-                    m_query = m_query.where(Invoice.tenant_id == current_user.tenant_id)
+                    m_query = m_query.where(_ACTIVE_INVOICE_FILTER, Invoice.tenant_id == current_user.tenant_id)
                 if branch_id:
                     m_query = m_query.where(Invoice.branch_id == branch_id)
                 m_res = await db.execute(m_query)
@@ -617,7 +622,7 @@ async def get_revenue_breakdown(
                     func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("m_col"),
                 ).where(Invoice.created_at >= m_start, Invoice.created_at < next_d)
                 if current_user.tenant_id:
-                    m_query = m_query.where(Invoice.tenant_id == current_user.tenant_id)
+                    m_query = m_query.where(_ACTIVE_INVOICE_FILTER, Invoice.tenant_id == current_user.tenant_id)
                 if branch_id:
                     m_query = m_query.where(Invoice.branch_id == branch_id)
                 m_res = await db.execute(m_query)
@@ -652,34 +657,17 @@ async def get_revenue_breakdown(
             m_query = select(
                 func.coalesce(func.sum(Invoice.total_amount), 0.0).label("m_rev"),
                 func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("m_col"),
-                func.coalesce(func.sum(case((or_(
-                    Invoice.appointment_source.ilike("%IVF%"),
-                    Invoice.appointment_source.ilike("%ART%"),
-                    Invoice.appointment_source.ilike("%PACKAGE%")
-                ), Invoice.total_amount), else_=0.0)), 0.0).label("m_ivf"),
-                func.coalesce(func.sum(case((or_(
-                    Invoice.appointment_source.ilike("%PHARM%"),
-                    Invoice.appointment_source.ilike("%RX%")
-                ), Invoice.total_amount), else_=0.0)), 0.0).label("m_pharmacy"),
-                func.coalesce(func.sum(case((or_(
-                    Invoice.appointment_source.ilike("%IP%"),
-                    Invoice.appointment_source.ilike("%WARD%")
-                ), Invoice.total_amount), else_=0.0)), 0.0).label("m_ipd"),
-                func.coalesce(func.sum(case((and_(
-                    ~Invoice.appointment_source.ilike("%IVF%"),
-                    ~Invoice.appointment_source.ilike("%ART%"),
-                    ~Invoice.appointment_source.ilike("%PACKAGE%"),
-                    ~Invoice.appointment_source.ilike("%PHARM%"),
-                    ~Invoice.appointment_source.ilike("%RX%"),
-                    ~Invoice.appointment_source.ilike("%IP%"),
-                    ~Invoice.appointment_source.ilike("%WARD%"),
-                ), Invoice.total_amount), else_=0.0)), 0.0).label("m_opd"),
+                func.coalesce(func.sum(case((is_ivf, Invoice.total_amount), else_=0.0)), 0.0).label("m_ivf"),
+                func.coalesce(func.sum(case((is_pharm, Invoice.total_amount), else_=0.0)), 0.0).label("m_pharmacy"),
+                func.coalesce(func.sum(case((is_ipd, Invoice.total_amount), else_=0.0)), 0.0).label("m_ipd"),
+                func.coalesce(func.sum(case((is_lims, Invoice.total_amount), else_=0.0)), 0.0).label("m_lims"),
+                func.coalesce(func.sum(case((is_opd, Invoice.total_amount), else_=0.0)), 0.0).label("m_opd"),
             ).where(
                 Invoice.created_at >= m_start,
                 Invoice.created_at < m_end,
             )
             if current_user.tenant_id:
-                m_query = m_query.where(Invoice.tenant_id == current_user.tenant_id)
+                m_query = m_query.where(_ACTIVE_INVOICE_FILTER, Invoice.tenant_id == current_user.tenant_id)
             if branch_id:
                 m_query = m_query.where(Invoice.branch_id == branch_id)
             m_res = await db.execute(m_query)
@@ -694,9 +682,21 @@ async def get_revenue_breakdown(
                 "ivf": round(float(m_row.m_ivf or 0.0), 2),
                 "pharmacy": round(float(m_row.m_pharmacy or 0.0), 2),
                 "ipd": round(float(m_row.m_ipd or 0.0), 2),
+                "lims": round(float(m_row.m_lims or 0.0), 2),
             })
 
-    # 4. Referring Doctors via SQL Group By
+    # 4. Referring Doctors via SQL Group By (active invoices, respects timeframe/department)
+    ref_join_conds = [
+        Invoice.patient_id == Patient.id,
+        _ACTIVE_INVOICE_FILTER,
+    ]
+    if start_time:
+        ref_join_conds.append(Invoice.created_at >= start_time)
+    if end_time:
+        ref_join_conds.append(Invoice.created_at <= end_time)
+    if dept_filter_clause is not None:
+        ref_join_conds.append(dept_filter_clause)
+
     ref_query = (
         select(
             Patient.referred_by_name,
@@ -705,7 +705,7 @@ async def get_revenue_breakdown(
             func.coalesce(func.sum(Invoice.total_amount), 0.0).label("rev_gen"),
             func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("col_gen"),
         )
-        .outerjoin(Invoice, Invoice.patient_id == Patient.id)
+        .outerjoin(Invoice, and_(*ref_join_conds))
     )
     if current_user.tenant_id:
         ref_query = ref_query.where(Patient.tenant_id == current_user.tenant_id)
@@ -733,10 +733,10 @@ async def get_revenue_breakdown(
         })
     referring_doctors.sort(key=lambda x: x["revenue_generated"], reverse=True)
 
-    # 5. Bed Occupancy Rate from DB via SQL
+    # 5. Bed Occupancy Rate from DB via SQL (case-insensitive status)
     bed_query = select(
         func.count(Bed.id).label("total_beds"),
-        func.coalesce(func.count(case((Bed.status == "Occupied", 1))), 0).label("occupied_beds"),
+        func.coalesce(func.count(case((func.lower(Bed.status) == "occupied", 1))), 0).label("occupied_beds"),
     )
     if current_user.tenant_id:
         bed_query = bed_query.where(Bed.tenant_id == current_user.tenant_id)
@@ -756,8 +756,8 @@ async def get_revenue_breakdown(
         pat_count_query = pat_count_query.where(Patient.branch_id == branch_id)
     active_patients_count = (await db.execute(pat_count_query)).scalar_one_or_none() or 0
 
-    # 7. Revenue Leakage Prevented (Calculated from resolved invoices)
-    leak_prev_query = select(Invoice.items)
+    # 7. Revenue Leakage Prevented (Calculated from active resolved invoices)
+    leak_prev_query = select(Invoice.items).where(_ACTIVE_INVOICE_FILTER)
     if current_user.tenant_id:
         leak_prev_query = leak_prev_query.where(Invoice.tenant_id == current_user.tenant_id)
     if branch_id:
@@ -769,17 +769,18 @@ async def get_revenue_breakdown(
             if it.get("resolved_from_leakage_id"):
                 leakage_prevented += float(it.get("total") or it.get("unit_price") or 0.0)
 
-    # 8. Clinician Billing & Productivity Performance
+    # 8. Clinician Billing & Productivity Performance (active invoices, attribute via doctor_id)
     clinician_query = (
         select(
-            User.name.label("doc_name"),
+            func.coalesce(User.name, "Unassigned / Front Desk").label("doc_name"),
             func.max(func.cast(User.role, String)).label("role_name"),
             func.count(func.distinct(Invoice.patient_id)).label("pat_count"),
             func.count(Invoice.id).label("inv_count"),
             func.coalesce(func.sum(Invoice.total_amount), 0.0).label("billed"),
             func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("collected"),
         )
-        .join(User, Invoice.created_by == User.id)
+        .outerjoin(User, Invoice.doctor_id == User.id)
+        .where(_ACTIVE_INVOICE_FILTER)
     )
     if start_time:
         clinician_query = clinician_query.where(Invoice.created_at >= start_time)
@@ -1031,8 +1032,8 @@ async def get_revenue_leakage(
     recorded in clinical records that lack a corresponding billed invoice.
     Strictly scoped to current_user.tenant_id.
     """
-    # 1. Gather all existing invoices for this tenant
-    inv_query = select(Invoice.patient_id, Invoice.items)
+    # 1. Gather all active (non-cancelled/refunded) invoices for this tenant
+    inv_query = select(Invoice.patient_id, Invoice.items).where(_ACTIVE_INVOICE_FILTER)
     if current_user.tenant_id:
         inv_query = inv_query.where(Invoice.tenant_id == current_user.tenant_id)
     res_inv = await db.execute(inv_query)
@@ -1153,7 +1154,12 @@ async def get_revenue_leakage(
         if leak_id in resolved_leakage_ids:
             continue
 
-        has_consult_inv = any("consult" in b or "op" in b for b in billed_patient_descriptions[apt.patient_id])
+        # Word-boundary safe check so "op" doesn't match "drop", "open", "doppler", etc.
+        import re as _re
+        has_consult_inv = any(
+            ("consult" in b) or bool(_re.search(r"\bop\b|\bopd\b", b))
+            for b in billed_patient_descriptions[apt.patient_id]
+        )
         if not has_consult_inv:
             leakage_items.append({
                 "leakage_id": leak_id,
@@ -1835,11 +1841,15 @@ async def get_doctor_productivity(
         total_consults = int(a_row.total or 0)
         comp_consults = int(a_row.completed or 0)
 
-        # Revenue created
+        # Revenue attributed to consulting doctor (doctor_id), active invoices only
         inv_q = select(
             func.coalesce(func.sum(Invoice.total_amount), 0.0).label("billed"),
             func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("collected"),
-        ).where(Invoice.tenant_id == tenant_id, Invoice.created_by == u.id)
+        ).where(
+            Invoice.tenant_id == tenant_id,
+            Invoice.doctor_id == u.id,
+            _ACTIVE_INVOICE_FILTER,
+        )
         if start_dt:
             inv_q = inv_q.where(Invoice.created_at >= start_dt)
         if end_dt:
@@ -1877,7 +1887,7 @@ async def get_doctor_productivity(
                 "revenue_billed": round(billed_amt, 2),
                 "revenue_collected": round(col_amt, 2),
                 "collection_rate_pct": col_rate,
-                "avg_duration_minutes": 18.0 if comp_consults > 0 else 0.0,
+                "avg_duration_minutes": 0.0,
             })
 
     doctors_list.sort(key=lambda x: (x["completed_consultations"], x["revenue_billed"]), reverse=True)
@@ -2021,7 +2031,7 @@ async def get_clinical_lab(
             "fertilization_rate_pct": fert_rate,
             "blastocyst_formation_rate_pct": blast_rate,
             "cleavage_rate_pct": cleavage_rate,
-            "clinical_pregnancy_rate_pct": completion_pct,
+            "clinical_pregnancy_rate_pct": 0.0,
             "multiple_pregnancy_rate_pct": 0.0,
         },
         "cycle_census": {
@@ -2169,10 +2179,13 @@ async def get_pharmacy_lab(
 ):
     """
     Pharmacy Dispensary & Diagnostic Laboratory Performance.
-    Aggregates real stock from InventoryBatch and real diagnostic orders from ClinicalRecord.
+    Aggregates real stock from InventoryBatch (per-pack adjusted) and real diagnostic
+    records from ClinicalRecord (excluding OPD consultations & triage notes).
     """
     tenant_id = current_user.tenant_id
+    start_dt, end_dt = _resolve_timeframe_bounds(timeframe, start_date, end_date)
     low_stock_count = 0
+    out_of_stock_count = 0
     pending_indents_count = 0
     top_medications = []
     total_dispensed = 0
@@ -2181,12 +2194,19 @@ async def get_pharmacy_lab(
     batches_count = 0
 
     try:
+        from sqlalchemy import func as sa_func
         from app.modules.pharmacy.model import InventoryBatch, PharmacyIndent
-        # Stock valuation (Amount spent on inventory purchase vs retail selling value)
+
+        # Per-unit pricing: quantity_available & quantity_received are loose units (tabs/caps),
+        # while purchase_rate / mrp / selling_price are stored per pack/strip.
+        eff_pack = sa_func.greatest(sa_func.coalesce(InventoryBatch.pack_size, 1), 1)
+        eff_retail = sa_func.coalesce(sa_func.nullif(InventoryBatch.selling_price, 0.0), InventoryBatch.mrp, 0.0)
+
+        # Stock valuation (current on-hand active batches)
         val_q = select(
             func.count(InventoryBatch.id).label("cnt"),
-            func.coalesce(func.sum(InventoryBatch.quantity_available * InventoryBatch.purchase_rate), 0.0).label("purchase_val"),
-            func.coalesce(func.sum(InventoryBatch.quantity_available * InventoryBatch.selling_price), 0.0).label("retail_val"),
+            func.coalesce(func.sum(InventoryBatch.quantity_available * InventoryBatch.purchase_rate / eff_pack), 0.0).label("purchase_val"),
+            func.coalesce(func.sum(InventoryBatch.quantity_available * eff_retail / eff_pack), 0.0).label("retail_val"),
         ).where(InventoryBatch.tenant_id == tenant_id, InventoryBatch.is_active == True)
         if branch_id:
             val_q = val_q.where(InventoryBatch.branch_id == branch_id)
@@ -2196,26 +2216,30 @@ async def get_pharmacy_lab(
         total_purchase_val = float(val_row.purchase_val or 0.0)
         total_retail_val = float(val_row.retail_val or 0.0)
 
-        # Low stock batches
-        pharma_low_query = select(func.count(InventoryBatch.id)).where(
+        # Low stock batches (<= 1 pack remaining, excluding already-zero batches counted separately)
+        pharma_low_query = select(
+            func.coalesce(func.count(case((and_(InventoryBatch.quantity_available > 0, InventoryBatch.quantity_available <= eff_pack), 1))), 0).label("low_cnt"),
+            func.coalesce(func.count(case((InventoryBatch.quantity_available <= 0, 1))), 0).label("oos_cnt"),
+        ).where(
             InventoryBatch.tenant_id == tenant_id,
-            InventoryBatch.quantity_available <= 10,
             InventoryBatch.is_active == True,
         )
         if branch_id:
             pharma_low_query = pharma_low_query.where(InventoryBatch.branch_id == branch_id)
-        low_stock_count = (await db.execute(pharma_low_query)).scalar_one_or_none() or 0
+        ls_row = (await db.execute(pharma_low_query)).one()
+        low_stock_count = int(ls_row.low_cnt or 0)
+        out_of_stock_count = int(ls_row.oos_cnt or 0)
 
-        # Pending indents
+        # Pending / open indents (PharmacyIndent.status defaults to "Submitted")
         indent_query = select(func.count(PharmacyIndent.id)).where(
             PharmacyIndent.tenant_id == tenant_id,
-            PharmacyIndent.status.ilike("pending"),
+            func.lower(PharmacyIndent.status).in_(["pending", "submitted", "open", "requested"]),
         )
         if branch_id:
             indent_query = indent_query.where(PharmacyIndent.branch_id == branch_id)
         pending_indents_count = (await db.execute(indent_query)).scalar_one_or_none() or 0
 
-        # Real Inventory Batches
+        # Real Inventory Batches (per-unit value adjusted by pack_size)
         batch_q = (
             select(InventoryBatch)
             .where(InventoryBatch.tenant_id == tenant_id, InventoryBatch.is_active == True)
@@ -2228,35 +2252,50 @@ async def get_pharmacy_lab(
         for b in batch_res.scalars().all():
             disp = max(0, int((b.quantity_received or 0) - (b.quantity_available or 0)))
             total_dispensed += disp
-            val = float(b.selling_price or b.mrp or 0.0) * disp
+            pack_sz = max(1, int(getattr(b, "pack_size", 1) or 1))
+            sheet_price = float(b.selling_price if (b.selling_price and b.selling_price > 0) else (b.mrp or 0.0))
+            val = (sheet_price / pack_sz) * disp
             top_medications.append({
                 "medication": b.item_name,
                 "category": b.category or "Medication",
                 "units_dispensed": disp,
                 "total_value": round(val, 2),
                 "in_stock": int(b.quantity_available or 0),
+                "pack_size": pack_sz,
             })
     except Exception:
         pass
 
-    # Real pharmacy sales revenue from cashier invoices
+    # Real pharmacy sales revenue collected from active (non-cancelled/refunded) invoices
     pharm_sales_val = 0.0
+    pharm_billed_val = 0.0
     try:
-        ph_inv_q = select(func.coalesce(func.sum(Invoice.total_amount), 0.0)).where(
+        ph_inv_q = select(
+            func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("collected"),
+            func.coalesce(func.sum(Invoice.total_amount), 0.0).label("billed"),
+        ).where(
             Invoice.tenant_id == tenant_id,
+            _ACTIVE_INVOICE_FILTER,
             or_(
                 Invoice.appointment_source.ilike("%PHARM%"),
                 Invoice.appointment_source.ilike("%RX%"),
                 Invoice.source_module.ilike("%pharm%"),
-            )
+            ),
         )
+        if start_dt:
+            ph_inv_q = ph_inv_q.where(Invoice.created_at >= start_dt)
+        if end_dt:
+            ph_inv_q = ph_inv_q.where(Invoice.created_at <= end_dt)
         if branch_id:
             ph_inv_q = ph_inv_q.where(Invoice.branch_id == branch_id)
-        pharm_sales_val = float((await db.execute(ph_inv_q)).scalar_one_or_none() or 0.0)
+        ph_row = (await db.execute(ph_inv_q)).one()
+        pharm_sales_val = float(ph_row.collected or 0.0)
+        pharm_billed_val = float(ph_row.billed or 0.0)
     except Exception:
         pharm_sales_val = 0.0
+        pharm_billed_val = 0.0
 
-    # Real Diagnostic lab telemetry from ClinicalRecord
+    # Real Diagnostic telemetry from ClinicalRecord (exclude OPD consultations & triage notes)
     tests_breakdown = []
     try:
         lab_q = (
@@ -2266,8 +2305,13 @@ async def get_pharmacy_lab(
             )
             .where(
                 ClinicalRecord.tenant_id == tenant_id,
+                func.lower(ClinicalRecord.record_type).notin_(_NON_DIAGNOSTIC_RECORD_TYPES),
             )
         )
+        if start_dt:
+            lab_q = lab_q.where(ClinicalRecord.created_at >= start_dt)
+        if end_dt:
+            lab_q = lab_q.where(ClinicalRecord.created_at <= end_dt)
         if branch_id:
             lab_q = lab_q.where(ClinicalRecord.branch_id == branch_id)
         lab_q = lab_q.group_by(ClinicalRecord.record_type).order_by(desc(func.count(ClinicalRecord.id))).limit(10)
@@ -2277,7 +2321,7 @@ async def get_pharmacy_lab(
             tests_breakdown.append({
                 "test_name": clean_name,
                 "tests_run": int(row[1]),
-                "avg_tat_hours": 2.0,
+                "avg_tat_hours": 0.0,
                 "abnormal_flag_pct": 0.0,
             })
     except Exception:
@@ -2287,16 +2331,18 @@ async def get_pharmacy_lab(
         "pharmacy": {
             "total_items_dispensed": total_dispensed,
             "low_stock_batch_alerts": low_stock_count,
+            "out_of_stock_batches": out_of_stock_count,
             "pending_procurement_indents": pending_indents_count,
             "total_purchase_value": round(total_purchase_val, 2),
             "total_retail_value": round(total_retail_val, 2),
             "total_sales_revenue": round(pharm_sales_val, 2),
+            "total_sales_billed": round(pharm_billed_val, 2),
             "inventory_batches_count": batches_count,
             "top_dispensed": top_medications,
         },
         "laboratory": {
             "total_diagnostic_tests_run": sum(t["tests_run"] for t in tests_breakdown),
-            "average_turnaround_time_hours": 2.0 if tests_breakdown else 0.0,
+            "average_turnaround_time_hours": 0.0,
             "sample_rejection_rate_pct": 0.0,
             "tests_breakdown": tests_breakdown,
         },
