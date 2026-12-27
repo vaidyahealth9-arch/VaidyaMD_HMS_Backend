@@ -76,14 +76,32 @@ class PharmacyService:
 
         for item in payload.items:
             qty_needed = item.quantity
+            req_name = (getattr(item, "item_name", None) or "").strip()
+            req_code = (item.item_code or "").strip()
+            req_batch_id = getattr(item, "batch_id", None)
+
+            # Build strict filter: when item_name is provided, never match a different medication
+            # even if legacy DB records share an item_code.
+            if req_name:
+                name_filter = func.lower(func.trim(InventoryBatch.item_name)) == req_name.lower()
+                if req_code and req_code.lower() != req_name.lower():
+                    item_match = or_(
+                        (InventoryBatch.item_code == req_code) & name_filter,
+                        name_filter,
+                    )
+                else:
+                    item_match = name_filter
+            else:
+                item_match = or_(
+                    InventoryBatch.item_code == req_code,
+                    func.lower(func.trim(InventoryBatch.item_name)) == req_code.lower(),
+                )
+
             b_query = (
                 select(InventoryBatch)
                 .where(
                     InventoryBatch.tenant_id == tenant_id,
-                    or_(
-                        InventoryBatch.item_code == item.item_code,
-                        func.lower(InventoryBatch.item_name) == item.item_code.lower()
-                    ),
+                    item_match,
                     InventoryBatch.quantity_available > 0,
                     InventoryBatch.is_active == True,
                 )
@@ -93,29 +111,39 @@ class PharmacyService:
             b_query = b_query.order_by(InventoryBatch.expiry_date.asc())
 
             res = await self.db.execute(b_query)
-            available_batches = res.scalars().all()
+            available_batches = list(res.scalars().all())
+
+            # Guard against legacy item_code collisions when caller only passed item_code
+            if not req_name and available_batches:
+                distinct_names = sorted({(b.item_name or "").strip() for b in available_batches if (b.item_name or "").strip()})
+                if len(distinct_names) > 1:
+                    raise ValueError(
+                        f"Ambiguous item_code '{req_code}' matches multiple medications ({', '.join(distinct_names)}). "
+                        "Please select the medication by name or resolve duplicate item codes in Pharmacy Masters."
+                    )
+
+            # Prioritize the explicitly selected batch_id first while preserving FEFO order for any overflow
+            if req_batch_id and available_batches:
+                available_batches.sort(key=lambda b: (0 if b.id == req_batch_id else 1, b.expiry_date))
 
             if not available_batches:
-                # Check if inactive batches exist for this item code
+                # Check if inactive batches exist for this medication
                 inactive_q = select(InventoryBatch).where(
                     InventoryBatch.tenant_id == tenant_id,
-                    or_(
-                        InventoryBatch.item_code == item.item_code,
-                        func.lower(InventoryBatch.item_name) == item.item_code.lower()
-                    ),
+                    item_match,
                 )
                 if branch_id:
                     inactive_q = inactive_q.where(or_(InventoryBatch.branch_id == branch_id, InventoryBatch.branch_id.is_(None)))
                 res_inact = await self.db.execute(inactive_q)
                 inact_batches = res_inact.scalars().all()
                 if inact_batches and all(not b.is_active for b in inact_batches):
-                    med_name = inact_batches[0].item_name or item.item_code
-                    raise ValueError(f"Cannot dispense '{med_name}' ({item.item_code}): This medication is currently marked as INACTIVE in Pharmacy Masters.")
-                raise ValueError(f"Out of stock for item code {item.item_code}")
+                    med_name = inact_batches[0].item_name or req_name or req_code
+                    raise ValueError(f"Cannot dispense '{med_name}' ({req_code}): This medication is currently marked as INACTIVE in Pharmacy Masters.")
+                raise ValueError(f"Out of stock for {req_name or req_code}")
 
             total_stock = sum(b.quantity_available for b in available_batches)
             if total_stock < qty_needed:
-                raise ValueError(f"Insufficient stock for {item.item_code}. Requested {qty_needed}, Available {total_stock}")
+                raise ValueError(f"Insufficient stock for {req_name or req_code}. Requested {qty_needed}, Available {total_stock}")
 
             for batch in available_batches:
                 if qty_needed <= 0:
@@ -695,11 +723,15 @@ class PharmacyService:
 
         if deactivate_all_batches and batch.item_code:
             from sqlalchemy import update
-            await self.db.execute(
+            deact_stmt = (
                 update(InventoryBatch)
                 .where(InventoryBatch.tenant_id == tenant_id, InventoryBatch.item_code == batch.item_code)
-                .values(is_active=False)
             )
+            if batch.item_name:
+                deact_stmt = deact_stmt.where(
+                    func.lower(func.trim(InventoryBatch.item_name)) == batch.item_name.strip().lower()
+                )
+            await self.db.execute(deact_stmt.values(is_active=False))
 
         await self.db.commit()
         return {"status": "success", "message": "Inventory batch deactivated successfully"}

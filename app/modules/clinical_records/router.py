@@ -13,6 +13,23 @@ from app.modules.clinical_records.schemas import ClinicalRecordCreate, ClinicalR
 
 router = APIRouter(prefix="/clinical-records", tags=["Clinical Records (Core EMR)"], dependencies=[Depends(get_current_user)])
 
+
+def _is_admin(user: User) -> bool:
+    role = (user.role.value if hasattr(user.role, "value") else str(user.role)).lower()
+    return role in ("admin", "super_admin", "hospital_admin")
+
+
+def _validate_visit_date(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise HTTPException(status_code=400, detail="visit_date must be a non-empty YYYY-MM-DD date string")
+    date_part = value.strip()[:10]
+    try:
+        datetime.strptime(date_part, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid visit_date format. Expected YYYY-MM-DD")
+    return date_part
+
+
 @router.post("", response_model=ClinicalRecordResponse, status_code=status.HTTP_201_CREATED)
 @router.post("/", response_model=ClinicalRecordResponse, status_code=status.HTTP_201_CREATED)
 async def create_clinical_record(
@@ -27,6 +44,12 @@ async def create_clinical_record(
     if patient.tenant_id != current_user.tenant_id:
         raise HTTPException(status_code=403, detail="Cross-tenant clinical record creation denied")
 
+    payload_data = dict(data.data or {})
+    if payload_data.get("visit_date") is not None and payload_data.get("visit_date") != "":
+        if not _is_admin(current_user):
+            raise HTTPException(status_code=403, detail="Only administrators can set a custom visit date")
+        payload_data["visit_date"] = _validate_visit_date(payload_data["visit_date"])
+
     record = ClinicalRecord(
         patient_id=data.patient_id,
         tenant_id=patient.tenant_id,
@@ -34,7 +57,7 @@ async def create_clinical_record(
         plugin_id=data.plugin_id or "opd",
         record_type=data.record_type,
         schema_version="1.0",
-        data=data.data,
+        data=payload_data,
         created_by=data.created_by or current_user.id,
     )
     db.add(record)
@@ -73,8 +96,26 @@ async def update_clinical_record(
     record = await db.get(ClinicalRecord, record_id)
     if not record:
         raise HTTPException(status_code=404, detail="Record not found")
+    if record.tenant_id != current_user.tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant clinical record update denied")
 
-    incoming_data = data.get("data") if ("data" in data and isinstance(data["data"], dict)) else data
+    incoming_data = dict(data.get("data") if ("data" in data and isinstance(data["data"], dict)) else data)
+    existing_visit_date = (record.data or {}).get("visit_date")
+    if "visit_date" in incoming_data:
+        new_visit_date = incoming_data["visit_date"]
+        if new_visit_date in (None, ""):
+            if existing_visit_date and not _is_admin(current_user):
+                raise HTTPException(status_code=403, detail="Only administrators can edit prescription/visit dates")
+            incoming_data.pop("visit_date", None)
+            if existing_visit_date and _is_admin(current_user):
+                # Allow admin to clear custom visit_date back to created_at fallback
+                record.data = {k: v for k, v in (record.data or {}).items() if k != "visit_date"}
+        else:
+            validated_date = _validate_visit_date(new_visit_date)
+            if validated_date != existing_visit_date and not _is_admin(current_user):
+                raise HTTPException(status_code=403, detail="Only administrators can edit prescription/visit dates")
+            incoming_data["visit_date"] = validated_date
+
     record.data = {**(record.data or {}), **incoming_data}
     flag_modified(record, "data")
     

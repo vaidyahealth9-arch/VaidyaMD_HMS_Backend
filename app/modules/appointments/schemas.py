@@ -4,7 +4,10 @@ from uuid import UUID
 from datetime import datetime
 
 class AppointmentCreate(BaseModel):
-    patient_id: UUID
+    patient_id: Optional[UUID] = None
+    guest_name: Optional[str] = None
+    guest_phone: Optional[str] = None
+    guest_gender: Optional[str] = None
     doctor_id: UUID
     department: Optional[str] = None
     scheduled_at: datetime
@@ -20,6 +23,7 @@ class AppointmentCreate(BaseModel):
     branch_id: Optional[UUID] = None
 
 class AppointmentUpdate(BaseModel):
+    patient_id: Optional[UUID] = None
     status: Optional[str] = None
     scheduled_at: Optional[datetime] = None
     notes: Optional[str] = None
@@ -32,7 +36,11 @@ class TriageUpdate(BaseModel):
 
 class AppointmentResponse(BaseModel):
     id: UUID
-    patient_id: UUID
+    patient_id: Optional[UUID] = None
+    is_unregistered: bool = False
+    guest_name: Optional[str] = None
+    guest_phone: Optional[str] = None
+    guest_gender: Optional[str] = None
     patient_name: Optional[str] = None
     patient_vid: Optional[str] = None
     patient_gender: Optional[str] = None

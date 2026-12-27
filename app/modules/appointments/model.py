@@ -18,7 +18,10 @@ class Appointment(Base):
     __tablename__ = "appointments"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    patient_id = Column(UUID(as_uuid=True), ForeignKey("patients.id"), nullable=False)
+    patient_id = Column(UUID(as_uuid=True), ForeignKey("patients.id"), nullable=True)
+    guest_name = Column(String(255), nullable=True)
+    guest_phone = Column(String(50), nullable=True)
+    guest_gender = Column(String(20), nullable=True)
     doctor_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
     department = Column(String(100), nullable=False, comment="E.g. 'fertility', 'opd'")
     scheduled_at = Column(DateTime, nullable=False)
