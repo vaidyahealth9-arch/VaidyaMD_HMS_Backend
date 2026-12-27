@@ -30,6 +30,40 @@ router = APIRouter(prefix="/analytics", tags=["Revenue Leakage & Hospital Analyt
 _EXCLUDED_INVOICE_STATUSES = (InvoiceStatus.CANCELLED, InvoiceStatus.REFUNDED)
 _ACTIVE_INVOICE_FILTER = Invoice.status.notin_(_EXCLUDED_INVOICE_STATUSES)
 
+
+def _resolved_invoice_doctor_id_expr():
+    """
+    Resolve the treating doctor for an invoice:
+    1. Explicit Invoice.doctor_id
+    2. Appointment referenced by Invoice.source_reference_id
+    3. Patient's most recent appointment on or before invoice creation (+1 day buffer)
+    """
+    src_appt_doc = (
+        select(Appointment.doctor_id)
+        .where(
+            Appointment.id == Invoice.source_reference_id,
+            Appointment.tenant_id == Invoice.tenant_id,
+            Appointment.doctor_id.isnot(None),
+        )
+        .correlate(Invoice)
+        .limit(1)
+        .scalar_subquery()
+    )
+    prior_appt_doc = (
+        select(Appointment.doctor_id)
+        .where(
+            Appointment.tenant_id == Invoice.tenant_id,
+            Appointment.patient_id == Invoice.patient_id,
+            Appointment.doctor_id.isnot(None),
+            Appointment.scheduled_at <= Invoice.created_at + timedelta(days=1),
+        )
+        .order_by(Appointment.scheduled_at.desc())
+        .correlate(Invoice)
+        .limit(1)
+        .scalar_subquery()
+    )
+    return func.coalesce(Invoice.doctor_id, src_appt_doc, prior_appt_doc)
+
 # Non-diagnostic clinical record types (OPD / triage notes should never appear as lab tests)
 _NON_DIAGNOSTIC_RECORD_TYPES = (
     "opd_consultation",
@@ -769,7 +803,8 @@ async def get_revenue_breakdown(
             if it.get("resolved_from_leakage_id"):
                 leakage_prevented += float(it.get("total") or it.get("unit_price") or 0.0)
 
-    # 8. Clinician Billing & Productivity Performance (active invoices, attribute via doctor_id)
+    # 8. Clinician Billing & Productivity Performance (active invoices, resolved treating doctor)
+    resolved_doc_id = _resolved_invoice_doctor_id_expr()
     clinician_query = (
         select(
             func.coalesce(User.name, "Unassigned / Front Desk").label("doc_name"),
@@ -779,7 +814,7 @@ async def get_revenue_breakdown(
             func.coalesce(func.sum(Invoice.total_amount), 0.0).label("billed"),
             func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("collected"),
         )
-        .outerjoin(User, Invoice.doctor_id == User.id)
+        .outerjoin(User, resolved_doc_id == User.id)
         .where(_ACTIVE_INVOICE_FILTER)
     )
     if start_time:
@@ -1816,6 +1851,28 @@ async def get_doctor_productivity(
     doc_res = await db.execute(doc_q)
     all_users = doc_res.scalars().all()
 
+    # Resolve treating doctor per invoice once (COALESCE doctor_id, source_ref appt, latest prior appt)
+    resolved_doc_id_expr = _resolved_invoice_doctor_id_expr()
+    inv_doc_totals: dict = {}
+    inv_agg_q = select(
+        resolved_doc_id_expr.label("doc_id"),
+        func.coalesce(func.sum(Invoice.total_amount), 0.0).label("billed"),
+        func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("collected"),
+    ).where(
+        Invoice.tenant_id == tenant_id,
+        _ACTIVE_INVOICE_FILTER,
+    )
+    if start_dt:
+        inv_agg_q = inv_agg_q.where(Invoice.created_at >= start_dt)
+    if end_dt:
+        inv_agg_q = inv_agg_q.where(Invoice.created_at <= end_dt)
+    if branch_id:
+        inv_agg_q = inv_agg_q.where(Invoice.branch_id == branch_id)
+    inv_agg_q = inv_agg_q.group_by(resolved_doc_id_expr)
+    for row in (await db.execute(inv_agg_q)).all():
+        if row.doc_id is not None:
+            inv_doc_totals[row.doc_id] = (float(row.billed or 0.0), float(row.collected or 0.0))
+
     doctors_list = []
     for u in all_users:
         u_role = (u.role.value if hasattr(u.role, "value") else str(u.role)).lower()
@@ -1841,24 +1898,8 @@ async def get_doctor_productivity(
         total_consults = int(a_row.total or 0)
         comp_consults = int(a_row.completed or 0)
 
-        # Revenue attributed to consulting doctor (doctor_id), active invoices only
-        inv_q = select(
-            func.coalesce(func.sum(Invoice.total_amount), 0.0).label("billed"),
-            func.coalesce(func.sum(Invoice.paid_amount), 0.0).label("collected"),
-        ).where(
-            Invoice.tenant_id == tenant_id,
-            Invoice.doctor_id == u.id,
-            _ACTIVE_INVOICE_FILTER,
-        )
-        if start_dt:
-            inv_q = inv_q.where(Invoice.created_at >= start_dt)
-        if end_dt:
-            inv_q = inv_q.where(Invoice.created_at <= end_dt)
-        if branch_id:
-            inv_q = inv_q.where(Invoice.branch_id == branch_id)
-        i_row = (await db.execute(inv_q)).one()
-        billed_amt = float(i_row.billed or 0.0)
-        col_amt = float(i_row.collected or 0.0)
+        # Revenue attributed to treating doctor (active invoices only)
+        billed_amt, col_amt = inv_doc_totals.get(u.id, (0.0, 0.0))
 
         # Clinical records authored
         rec_q = select(func.count(ClinicalRecord.id)).where(
