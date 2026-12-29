@@ -149,7 +149,7 @@ async def get_invoice(
     service: BillingService = Depends(get_billing_service),
 ):
     try:
-        return await service.get_invoice(invoice_id)
+        return await service.get_invoice(invoice_id, tenant_id=current_user.tenant_id)
     except InvoiceNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
@@ -162,7 +162,7 @@ async def add_invoice_payment(
     service: BillingService = Depends(get_billing_service),
 ):
     try:
-        return await service.record_payment(invoice_id, payload)
+        return await service.record_payment(invoice_id, payload, tenant_id=current_user.tenant_id)
     except InvoiceNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except InsufficientWalletBalanceError as e:

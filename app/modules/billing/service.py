@@ -483,14 +483,14 @@ class BillingService:
         invoices = result.scalars().all()
         return [self._build_invoice_response(inv, inv.patient) for inv in invoices]
 
-    async def get_invoice(self, invoice_id: UUID) -> InvoiceResponse:
+    async def get_invoice(self, invoice_id: UUID, tenant_id: Optional[UUID] = None) -> InvoiceResponse:
         invoice = await self.db.get(Invoice, invoice_id)
         if not invoice or (tenant_id and invoice.tenant_id != tenant_id):
             raise InvoiceNotFoundError("Invoice not found")
         patient = await self.db.get(Patient, invoice.patient_id)
         return self._build_invoice_response(invoice, patient)
 
-    async def record_payment(self, invoice_id: UUID, payload: PaymentRequest) -> InvoiceResponse:
+    async def record_payment(self, invoice_id: UUID, payload: PaymentRequest, tenant_id: Optional[UUID] = None) -> InvoiceResponse:
         invoice = await self.db.get(Invoice, invoice_id)
         if not invoice or (tenant_id and invoice.tenant_id != tenant_id):
             raise InvoiceNotFoundError("Invoice not found")
