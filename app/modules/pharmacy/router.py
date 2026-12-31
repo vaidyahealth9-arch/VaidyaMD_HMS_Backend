@@ -8,8 +8,9 @@ from app.core.models import User
 from app.core.dependencies import get_current_user, get_branch_context
 from app.modules.pharmacy.service import PharmacyService
 from app.modules.pharmacy.schemas import (
-    IndentCreate, IndentStatusUpdate, PurchaseOrderCreate, GRNCreate, DispenseRequest, PurchaseReturnCreate
+    IndentCreate, IndentStatusUpdate, PurchaseOrderCreate, GRNCreate, DispenseRequest, PurchaseReturnCreate, StockLogResponse
 )
+from app.modules.pharmacy.stock_audit import list_stock_logs
 
 router = APIRouter(prefix="/pharmacy", tags=["Pharmacy & Inventory (Clean Architecture)"], dependencies=[Depends(get_current_user)])
 
@@ -82,7 +83,7 @@ async def create_inventory_batch(
 ):
     if not current_user.tenant_id:
         raise HTTPException(status_code=403, detail="Tenant context required to create batch")
-    return await service.create_batch(payload, tenant_id=current_user.tenant_id, branch_id=branch_id)
+    return await service.create_batch(payload, tenant_id=current_user.tenant_id, branch_id=branch_id, performed_by_id=current_user.id)
 
 @router.put("/batches/{batch_id}")
 async def update_inventory_batch(
@@ -93,7 +94,7 @@ async def update_inventory_batch(
 ):
     if not current_user.tenant_id:
         raise HTTPException(status_code=403, detail="Tenant context required to update batch")
-    return await service.update_batch(batch_id, payload, tenant_id=current_user.tenant_id)
+    return await service.update_batch(batch_id, payload, tenant_id=current_user.tenant_id, performed_by_id=current_user.id)
 
 @router.delete("/batches/{batch_id}")
 async def delete_inventory_batch(
@@ -104,7 +105,35 @@ async def delete_inventory_batch(
 ):
     if not current_user.tenant_id:
         raise HTTPException(status_code=403, detail="Tenant context required to delete batch")
-    return await service.delete_batch(batch_id, tenant_id=current_user.tenant_id, deactivate_all_batches=deactivate_all)
+    return await service.delete_batch(batch_id, tenant_id=current_user.tenant_id, deactivate_all_batches=deactivate_all, performed_by_id=current_user.id)
+
+
+@router.get("/stock-logs", response_model=list[StockLogResponse])
+@router.get("/stock-logs/", response_model=list[StockLogResponse], include_in_schema=False)
+async def get_pharmacy_stock_logs(
+    batch_id: Optional[UUID] = None,
+    item_code: Optional[str] = None,
+    batch_number: Optional[str] = None,
+    search: Optional[str] = None,
+    action: Optional[str] = None,
+    limit: int = Query(100, ge=1, le=500),
+    branch_id: Optional[UUID] = Depends(get_branch_context),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if not current_user.tenant_id:
+        raise HTTPException(status_code=403, detail="Tenant context required to view stock logs")
+    return await list_stock_logs(
+        db,
+        tenant_id=current_user.tenant_id,
+        branch_id=branch_id,
+        batch_id=batch_id,
+        item_code=item_code,
+        batch_number=batch_number,
+        search=search,
+        action=action,
+        limit=limit,
+    )
 
 @router.get("/indents")
 @router.get("/indents/", include_in_schema=False)
@@ -202,10 +231,11 @@ async def create_grn(
 @router.post("/grns/{grn_id}/stock/", include_in_schema=False)
 async def commit_grn_to_stock(
     grn_id: UUID,
+    current_user: User = Depends(get_current_user),
     service: PharmacyService = Depends(get_pharmacy_service)
 ):
     try:
-        return await service.commit_grn_to_stock(grn_id)
+        return await service.commit_grn_to_stock(grn_id, performed_by_id=current_user.id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 

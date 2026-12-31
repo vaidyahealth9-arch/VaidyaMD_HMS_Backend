@@ -1,7 +1,7 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from typing import Optional, Any, List
 from uuid import UUID
-from datetime import date
+from datetime import date, datetime
 
 class IndentCreate(BaseModel):
     requesting_department: str = "OPD"
@@ -81,3 +81,23 @@ class PurchaseReturnCreate(BaseModel):
     items: List[PurchaseReturnItem]
     notes: Optional[str] = None
     branch_id: Optional[UUID] = None
+
+
+class StockLogResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    batch_id: Optional[UUID] = None
+    item_code: str
+    item_name: str
+    batch_number: str
+    action: str
+    qty_delta: int
+    qty_before: int
+    qty_after: int
+    reference_type: Optional[str] = None
+    reference_id: Optional[str] = None
+    notes: Optional[str] = None
+    performed_by_id: Optional[UUID] = None
+    performed_by_name: Optional[str] = None
+    created_at: datetime

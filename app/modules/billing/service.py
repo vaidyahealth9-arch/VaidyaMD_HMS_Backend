@@ -654,6 +654,14 @@ class BillingService:
         invoice.payment_transactions = txs
         flag_modified(invoice, "payment_transactions")
 
+        from app.modules.pharmacy.stock_audit import restore_stock_for_cancelled_invoice
+        await restore_stock_for_cancelled_invoice(
+            self.db,
+            invoice=invoice,
+            cancelled_by=cancelled_by,
+            reason=reason,
+        )
+
         await self.db.commit()
         await self.db.refresh(invoice)
         patient = await self.db.get(Patient, invoice.patient_id)

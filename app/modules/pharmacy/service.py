@@ -18,6 +18,7 @@ from app.modules.pharmacy.model import (
 from app.modules.pharmacy.schemas import (
     IndentCreate, IndentStatusUpdate, PurchaseOrderCreate, GRNCreate, DispenseRequest
 )
+from app.modules.pharmacy.stock_audit import record_stock_log
 
 class PharmacyService:
     def __init__(self, db: AsyncSession):
@@ -145,12 +146,15 @@ class PharmacyService:
             if total_stock < qty_needed:
                 raise ValueError(f"Insufficient stock for {req_name or req_code}. Requested {qty_needed}, Available {total_stock}")
 
+            dispensed_audit_batches = []
             for batch in available_batches:
                 if qty_needed <= 0:
                     break
-                deduct_qty = min(batch.quantity_available, qty_needed)
-                batch.quantity_available -= deduct_qty
+                qty_before = int(batch.quantity_available or 0)
+                deduct_qty = min(qty_before, qty_needed)
+                batch.quantity_available = qty_before - deduct_qty
                 qty_needed -= deduct_qty
+                dispensed_audit_batches.append((batch, qty_before, batch.quantity_available))
                 
                 pack_sz = max(1, getattr(batch, "pack_size", 1) or 1)
                 sheet_price = batch.selling_price if (batch.selling_price and batch.selling_price > 0) else (batch.mrp if (batch.mrp and batch.mrp > 0) else (batch.purchase_rate or 0.0))
@@ -242,6 +246,20 @@ class PharmacyService:
             branch_id=branch_id,
         )
         invoice_resp = await billing_service.create_invoice(invoice_create, tenant_id=tenant_id)
+
+        for batch_obj, q_before, q_after in dispensed_audit_batches:
+            record_stock_log(
+                self.db,
+                batch=batch_obj,
+                action="DISPENSE",
+                qty_before=q_before,
+                qty_after=q_after,
+                performed_by_id=current_user.id if current_user else creator_id,
+                reference_type="invoice",
+                reference_id=invoice_resp.invoice_number,
+                notes=f"Dispensed for patient {patient.name}",
+            )
+        await self.db.flush()
 
         if getattr(payload, "indent_id", None):
             try:
@@ -471,7 +489,7 @@ class PharmacyService:
         await self.db.refresh(grn)
         return grn
 
-    async def commit_grn_to_stock(self, grn_id: UUID):
+    async def commit_grn_to_stock(self, grn_id: UUID, performed_by_id: Optional[UUID] = None):
         grn = await self.db.get(GoodsReceivedNote, grn_id)
         if not grn:
             raise ValueError("GRN not found")
@@ -507,6 +525,18 @@ class PharmacyService:
                 rack_location=item.get("rack_location", "Rack A-01"),
             )
             self.db.add(batch)
+            await self.db.flush()
+            record_stock_log(
+                self.db,
+                batch=batch,
+                action="GRN_INWARD",
+                qty_before=0,
+                qty_after=loose_qty,
+                performed_by_id=performed_by_id or grn.verified_by_id,
+                reference_type="grn",
+                reference_id=grn.grn_number,
+                notes=f"Committed from GRN {grn.grn_number} ({grn.vendor_name})",
+            )
             items_added += 1
 
         grn.status = "Stocked"
@@ -617,7 +647,7 @@ class PharmacyService:
         await self.db.commit()
         return {"status": "success", "message": "Vendor deleted successfully"}
 
-    async def create_batch(self, data: dict, tenant_id: UUID, branch_id: Optional[UUID] = None) -> InventoryBatch:
+    async def create_batch(self, data: dict, tenant_id: UUID, branch_id: Optional[UUID] = None, performed_by_id: Optional[UUID] = None) -> InventoryBatch:
         exp_date = date.today() + timedelta(days=365)
         if data.get("expiry_date"):
             try:
@@ -664,14 +694,28 @@ class PharmacyService:
             is_active=bool(data.get("is_active", True)),
         )
         self.db.add(batch)
+        await self.db.flush()
+        record_stock_log(
+            self.db,
+            batch=batch,
+            action="CREATE_BATCH",
+            qty_before=0,
+            qty_after=qty_available,
+            performed_by_id=performed_by_id,
+            reference_type="manual",
+            reference_id=batch.batch_number,
+            notes=data.get("notes") or "Batch created manually",
+        )
         await self.db.commit()
         await self.db.refresh(batch)
         return batch
 
-    async def update_batch(self, batch_id: UUID, data: dict, tenant_id: UUID) -> InventoryBatch:
+    async def update_batch(self, batch_id: UUID, data: dict, tenant_id: UUID, performed_by_id: Optional[UUID] = None) -> InventoryBatch:
         batch = await self.db.get(InventoryBatch, batch_id)
         if not batch or batch.tenant_id != tenant_id:
             raise HTTPException(status_code=404, detail="Inventory batch not found")
+
+        qty_before = int(batch.quantity_available or 0)
 
         for key in ["item_code", "item_name", "generic_name", "category", "batch_number", "rack_location"]:
             if key in data and data[key] is not None:
@@ -711,15 +755,40 @@ class PharmacyService:
             except Exception:
                 pass
 
+        if int(batch.quantity_available or 0) != qty_before:
+            record_stock_log(
+                self.db,
+                batch=batch,
+                action="MANUAL_ADJUST",
+                qty_before=qty_before,
+                qty_after=int(batch.quantity_available or 0),
+                performed_by_id=performed_by_id,
+                reference_type="manual",
+                reference_id=batch.batch_number,
+                notes=data.get("adjustment_reason") or data.get("notes") or "Manual batch stock update",
+            )
+
         await self.db.commit()
         await self.db.refresh(batch)
         return batch
 
-    async def delete_batch(self, batch_id: UUID, tenant_id: UUID, deactivate_all_batches: bool = False) -> dict:
+    async def delete_batch(self, batch_id: UUID, tenant_id: UUID, deactivate_all_batches: bool = False, performed_by_id: Optional[UUID] = None) -> dict:
         batch = await self.db.get(InventoryBatch, batch_id)
         if not batch or batch.tenant_id != tenant_id:
             raise HTTPException(status_code=404, detail="Inventory batch not found")
+        qty_snapshot = int(batch.quantity_available or 0)
         batch.is_active = False
+        record_stock_log(
+            self.db,
+            batch=batch,
+            action="DEACTIVATE",
+            qty_before=qty_snapshot,
+            qty_after=qty_snapshot,
+            performed_by_id=performed_by_id,
+            reference_type="manual",
+            reference_id=batch.batch_number,
+            notes="Batch deactivated",
+        )
 
         if deactivate_all_batches and batch.item_code:
             from sqlalchemy import update

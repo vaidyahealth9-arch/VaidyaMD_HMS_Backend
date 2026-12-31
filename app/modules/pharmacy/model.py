@@ -140,3 +140,26 @@ class PharmacyPurchaseReturn(Base):
 
     vendor = relationship("PharmacyVendor")
     created_by = relationship("User", foreign_keys=[created_by_id])
+
+
+class PharmacyStockLog(Base):
+    __tablename__ = "pharmacy_stock_logs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(UUID(as_uuid=True), ForeignKey("hospitals.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(UUID(as_uuid=True), ForeignKey("branches.id", ondelete="SET NULL"), nullable=True, index=True)
+    batch_id = Column(UUID(as_uuid=True), ForeignKey("inventory_batches.id", ondelete="SET NULL"), nullable=True, index=True)
+    item_code = Column(String(50), nullable=False, index=True)
+    item_name = Column(String(150), nullable=False)
+    batch_number = Column(String(50), nullable=False, index=True)
+    action = Column(String(40), nullable=False, index=True)
+    qty_delta = Column(Integer, nullable=False)
+    qty_before = Column(Integer, nullable=False)
+    qty_after = Column(Integer, nullable=False)
+    reference_type = Column(String(40), nullable=True)
+    reference_id = Column(String(100), nullable=True)
+    notes = Column(Text, nullable=True)
+    performed_by_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    performed_by = relationship("User", foreign_keys=[performed_by_id])
