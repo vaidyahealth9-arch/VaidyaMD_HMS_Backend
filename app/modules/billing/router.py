@@ -392,25 +392,52 @@ async def get_doctor_revenue_report(
     res = await db.execute(stmt)
     invoices = res.scalars().all()
 
+    # Fallback lookup for historical OPD invoices missing doctor_id
+    apt_ids = [
+        inv.source_reference_id
+        for inv in invoices
+        if not inv.doctor_id
+        and inv.source_reference_id
+        and (inv.source_module or inv.appointment_source or "").lower() in ("opd", "op", "appointment", "appointments")
+    ]
+    apt_doctor_map = {}
+    if apt_ids:
+        from app.modules.appointments.model import Appointment
+        apt_res = await db.execute(
+            select(Appointment.id, Appointment.doctor_id).where(
+                Appointment.tenant_id == tenant_id,
+                Appointment.id.in_(apt_ids),
+            )
+        )
+        apt_doctor_map = {row[0]: str(row[1]) for row in apt_res.all() if row[1]}
+
     for inv in invoices:
-        # Match by explicit doctor_id or referring doctor name
+        # Match by explicit doctor_id, linked appointment doctor_id, referring doctor name, or reason text
         matched_key = None
         if inv.doctor_id and str(inv.doctor_id) in doctor_map:
             matched_key = str(inv.doctor_id)
+        elif inv.source_reference_id and apt_doctor_map.get(inv.source_reference_id) in doctor_map:
+            matched_key = apt_doctor_map[inv.source_reference_id]
         elif inv.referring_doctor:
             clean_ref = inv.referring_doctor.lower().replace("dr.", "").replace("dr ", "").strip()
             if clean_ref in name_lookup:
                 matched_key = name_lookup[clean_ref]
             else:
                 for k, v in name_lookup.items():
-                    if k in clean_ref or clean_ref in k:
+                    if k and (k in clean_ref or clean_ref in k):
                         matched_key = v
                         break
+        if not matched_key and inv.reason_for_attendance:
+            clean_reason = inv.reason_for_attendance.lower().replace("dr.", "").replace("dr ", "")
+            for k, v in name_lookup.items():
+                if k and k in clean_reason:
+                    matched_key = v
+                    break
 
         if not matched_key:
             doc_key = str(inv.doctor_id) if inv.doctor_id else (inv.referring_doctor or "Hospital General Desk")
             doc_name = inv.referring_doctor or (inv.doctor.name if getattr(inv, 'doctor', None) else "Hospital General Desk")
-            if doc_name and not doc_name.startswith("Dr"):
+            if doc_name and doc_name != "Hospital General Desk" and not doc_name.startswith("Dr"):
                 doc_name = f"Dr. {doc_name}"
             matched_key = doc_key
 

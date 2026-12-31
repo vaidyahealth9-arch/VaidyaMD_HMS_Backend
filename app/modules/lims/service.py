@@ -65,12 +65,20 @@ class LIMSService:
                 from app.modules.billing.schemas import InvoiceCreate, InvoiceItem
                 from decimal import Decimal
                 bill_svc = BillingService(self.db)
+                inv_doc_id = getattr(payload, "doctor_id", None) or (
+                    current_user.id if getattr(current_user, "is_doctor", False) else None
+                )
+                inv_ref_doc = getattr(payload, "referring_doctor", None) or (
+                    current_user.name if getattr(current_user, "is_doctor", False) else None
+                )
                 inv_create = InvoiceCreate(
                     patient_id=payload.patient_id,
                     source_module="lims",
                     appointment_source="LAB",
                     source_reference_id=record.id,
                     reason_for_attendance=f"Lab Diagnostic: {payload.test_name}",
+                    doctor_id=inv_doc_id,
+                    referring_doctor=inv_ref_doc,
                     items=[
                         InvoiceItem(
                             description=f"Lab Test: {payload.test_name}",

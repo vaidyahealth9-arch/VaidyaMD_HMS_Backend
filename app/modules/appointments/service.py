@@ -209,6 +209,8 @@ class AppointmentService:
                 source_module="opd",
                 source_reference_id=appointment.id,
                 reason_for_attendance=reason_text,
+                doctor_id=data.doctor_id,
+                referring_doctor=doctor.name,
                 items=[
                     InvoiceItem(
                         description=item_desc,
